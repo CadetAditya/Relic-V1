@@ -1,16 +1,27 @@
 """
-Unsupervised Feature Engineering Module for RELIC
-Integrates DBSCAN (Spatial Hotspot Clustering) and Isolation Forest (Velocity & Liquidity Anomaly)
-Strictly Leakage-Free: Fitted exclusively on historical training events (Events 1-254).
+Unsupervised Feature Engineering Module for RELIC.
+
+Implements leakage-free unsupervised anomaly and spatial-clustering signals
+for ATM cash-out interception:
+  1. DBSCAN Spatial Fraud Hotspot Clustering (haversine metric over verified
+     historical fraud withdrawal coordinates).
+  2. Account Velocity Anomaly Scorer (Isolation Forest over short-horizon
+     incoming fund velocity and sender fan-in).
+  3. ATM Temporal Liquidity Anomaly Scorer (Isolation Forest over terminal-level
+     withdrawal burstiness, off-peak night share, and mean ticket size).
+
+All unsupervised estimators are strictly calibrated on historical training
+events (first 254 prediction episodes) to prevent temporal data leakage.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
+
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
 from sklearn.cluster import DBSCAN
 from sklearn.ensemble import IsolationForest
 
@@ -44,6 +55,19 @@ except ImportError:
     NIGHT_END_HOUR = 6
     RANDOM_STATE = 42
     TRAIN_EVENTS_COUNT = 254
+
+ACCOUNT_VELOCITY_FEATURE_COLUMNS: List[str] = [
+    "tx_count_last_2h",
+    "incoming_amount_sum",
+    "unique_senders_count",
+    "avg_inter_tx_seconds",
+]
+
+ATM_LIQUIDITY_FEATURE_COLUMNS: List[str] = [
+    "withdrawals_last_3h",
+    "off_peak_night_ratio",
+    "avg_withdrawal_size_at_atm",
+]
 
 
 def _ensure_timestamp(value: Union[str, pd.Timestamp]) -> pd.Timestamp:
@@ -94,6 +118,65 @@ class UnsupervisedFeatureEngine:
         self.iforest_acc: Optional[IsolationForest] = None
         self.iforest_atm: Optional[IsolationForest] = None
 
+    # ------------------------------------------------------------------
+    # Shared Feature Extraction Helpers (Training & Inference Parity)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_account_velocity_vector(
+        account_id: str,
+        pred_time: pd.Timestamp,
+        transactions_df: pd.DataFrame,
+        tx_dt: Optional[pd.Series] = None,
+    ) -> List[float]:
+        """Extracts [tx_count_last_2h, incoming_amount_sum, unique_senders_count, avg_inter_tx_seconds]."""
+        if transactions_df is None or transactions_df.empty:
+            return [0, 0.0, 0, 0.0]
+
+        dt_series = tx_dt if tx_dt is not None else _ensure_datetime_series(transactions_df, "transaction_datetime")
+        window_start = pred_time - pd.Timedelta(hours=VELOCITY_LOOKBACK_HOURS)
+
+        window_mask = (
+            (transactions_df["receiver_account_id"] == account_id)
+            & (dt_series >= window_start)
+            & (dt_series <= pred_time)
+        )
+        sub_tx = transactions_df[window_mask]
+        tx_count = len(sub_tx)
+
+        if tx_count == 0:
+            return [0, 0.0, 0, 0.0]
+
+        amount_sum = float(sub_tx["amount"].sum())
+        unique_senders = int(sub_tx["sender_account_id"].nunique())
+
+        avg_inter_seconds = 0.0
+        if tx_count > 1:
+            inter_gaps = dt_series[window_mask].sort_values().diff().dt.total_seconds().dropna()
+            if not inter_gaps.empty:
+                avg_inter_seconds = float(inter_gaps.mean())
+
+        return [tx_count, amount_sum, unique_senders, avg_inter_seconds]
+
+    @staticmethod
+    def _extract_atm_liquidity_vector(
+        sub_prior_wd: Optional[pd.DataFrame],
+        window_start: pd.Timestamp,
+    ) -> List[float]:
+        """Extracts [withdrawals_last_3h, off_peak_night_ratio, avg_withdrawal_size_at_atm]."""
+        if sub_prior_wd is None or sub_prior_wd.empty:
+            return [0, 0.0, 0.0]
+
+        w_3h = int((sub_prior_wd["withdrawal_datetime"] >= window_start).sum())
+        hours = sub_prior_wd["withdrawal_datetime"].dt.hour
+        night_ratio = float(((hours >= NIGHT_START_HOUR) | (hours < NIGHT_END_HOUR)).mean())
+        avg_size = float(sub_prior_wd["amount"].mean())
+        return [w_3h, night_ratio, avg_size]
+
+    # ------------------------------------------------------------------
+    # Offline Leakage-Free Training
+    # ------------------------------------------------------------------
+
     def _fit_dbscan_hotspots(
         self,
         withdrawals: pd.DataFrame,
@@ -140,12 +223,77 @@ class UnsupervisedFeatureEngine:
         )
         return core_points_deg
 
+    def _fit_account_velocity_model(
+        self,
+        train_events: pd.DataFrame,
+        transactions: pd.DataFrame,
+    ) -> IsolationForest:
+        """Fits the Account Velocity Isolation Forest across historical training episodes."""
+        print("\n[Component B1] Fitting Account Velocity Isolation Forest...")
+        tx_dt = _ensure_datetime_series(transactions, "transaction_datetime")
+        acc_rows = [
+            self._extract_account_velocity_vector(
+                ev["account_id"],
+                _ensure_timestamp(ev["prediction_datetime"]),
+                transactions,
+                tx_dt=tx_dt,
+            )
+            for _, ev in train_events.iterrows()
+        ]
+        acc_feat_df = pd.DataFrame(acc_rows, columns=ACCOUNT_VELOCITY_FEATURE_COLUMNS)
+
+        model = IsolationForest(
+            n_estimators=IFOREST_N_ESTIMATORS,
+            contamination=IFOREST_CONTAMINATION,
+            random_state=RANDOM_STATE,
+            n_jobs=-1,
+        )
+        model.fit(acc_feat_df)
+        print(f"✓ Account Velocity Isolation Forest fitted on {len(acc_feat_df)} training instances.")
+        return model
+
+    def _fit_atm_liquidity_model(
+        self,
+        train_events: pd.DataFrame,
+        atm_locations: pd.DataFrame,
+        withdrawals: pd.DataFrame,
+    ) -> IsolationForest:
+        """Fits the ATM Temporal Liquidity Isolation Forest on sampled historical snapshots."""
+        print("\n[Component B2] Fitting ATM Temporal Liquidity Isolation Forest...")
+        wd_by_atm = {atm_id: grp for atm_id, grp in withdrawals.groupby("atm_id")}
+        unique_atms = atm_locations["atm_id"].unique()
+
+        atm_rows: List[List[float]] = []
+        for _, ev in train_events.iloc[::ATM_BASELINE_STRIDE].iterrows():
+            t0 = _ensure_timestamp(ev["prediction_datetime"])
+            window_start = t0 - pd.Timedelta(hours=LIQUIDITY_LOOKBACK_HOURS)
+            for atm_id in unique_atms:
+                atm_hist = wd_by_atm.get(atm_id)
+                sub_prior = (
+                    atm_hist[atm_hist["withdrawal_datetime"] <= t0]
+                    if atm_hist is not None and not atm_hist.empty
+                    else None
+                )
+                atm_rows.append(self._extract_atm_liquidity_vector(sub_prior, window_start))
+
+        atm_feat_df = pd.DataFrame(atm_rows, columns=ATM_LIQUIDITY_FEATURE_COLUMNS)
+
+        model = IsolationForest(
+            n_estimators=IFOREST_N_ESTIMATORS,
+            contamination=IFOREST_CONTAMINATION,
+            random_state=RANDOM_STATE,
+            n_jobs=-1,
+        )
+        model.fit(atm_feat_df)
+        print(f"✓ ATM Liquidity Isolation Forest fitted on {len(atm_feat_df)} baseline terminal records.")
+        return model
+
     def fit(
         self,
-        tables: dict,
+        tables: Dict[str, pd.DataFrame],
         events_df: pd.DataFrame,
-        train_events_count: int = 254
-    ):
+        train_events_count: int = TRAIN_EVENTS_COUNT,
+    ) -> "UnsupervisedFeatureEngine":
         """
         Fits all unsupervised models strictly on historical training events (Events 1-254).
         Guarantees zero data leakage into evaluation or production test sets.
@@ -154,10 +302,9 @@ class UnsupervisedFeatureEngine:
         print("FITTING LEAKAGE-FREE UNSUPERVISED FEATURE MODELS (EVENTS 1-254)")
         print("=" * 70)
 
-        # 1. Determine training cutoff
         eligible_events = events_df[events_df["has_next_withdrawal"]].sort_values("prediction_datetime")
         train_events = eligible_events.iloc[:train_events_count]
-        train_cutoff = train_events["prediction_datetime"].max()
+        train_cutoff = _ensure_timestamp(train_events["prediction_datetime"].max())
         print(f"✓ Training window cutoff datetime: {train_cutoff} ({len(train_events)} events)")
 
         withdrawals = tables["withdrawals"].copy()
@@ -166,93 +313,18 @@ class UnsupervisedFeatureEngine:
         transactions = tables["transactions"].copy()
         transactions["transaction_datetime"] = _ensure_datetime_series(transactions, "transaction_datetime")
 
-        self.dbscan_core_points_deg = self._fit_dbscan_hotspots(
-            withdrawals, atm_locations, _ensure_timestamp(train_cutoff)
-        )
+        self.dbscan_core_points_deg = self._fit_dbscan_hotspots(withdrawals, atm_locations, train_cutoff)
+        self.iforest_acc = self._fit_account_velocity_model(train_events, transactions)
+        self.iforest_atm = self._fit_atm_liquidity_model(train_events, atm_locations, withdrawals)
 
-        # ----------------------------------------------------------------------
-        # B1. Isolation Forest: Account Velocity Anomaly
-        # Features: [tx_count_last_2h, incoming_amount_sum, unique_senders_count, avg_inter_tx_seconds]
-        # ----------------------------------------------------------------------
-        print("\n[Component B1] Fitting Account Velocity Isolation Forest...")
-        acc_feat_rows = []
-        for _, ev in train_events.iterrows():
-            acc_id = ev["account_id"]
-            t0 = ev["prediction_datetime"]
-            t_start = t0 - pd.Timedelta(hours=2)
-
-            sub_tx = transactions[
-                (transactions["receiver_account_id"] == acc_id) &
-                (transactions["transaction_datetime"] >= t_start) &
-                (transactions["transaction_datetime"] <= t0)
-            ]
-
-            tx_count = len(sub_tx)
-            amount_sum = float(sub_tx["amount"].sum()) if not sub_tx.empty else 0.0
-            unique_senders = int(sub_tx["sender_account_id"].nunique()) if not sub_tx.empty else 0
-            if tx_count > 1:
-                diffs = sub_tx.sort_values("transaction_datetime")["transaction_datetime"].diff().dt.total_seconds().dropna()
-                avg_inter = float(diffs.mean()) if not diffs.empty else 0.0
-            else:
-                avg_inter = 0.0
-
-            acc_feat_rows.append([tx_count, amount_sum, unique_senders, avg_inter])
-
-        acc_feat_df = pd.DataFrame(
-            acc_feat_rows,
-            columns=["tx_count_last_2h", "incoming_amount_sum", "unique_senders_count", "avg_inter_tx_seconds"]
-        )
-
-        self.iforest_acc = IsolationForest(
-            n_estimators=IFOREST_N_ESTIMATORS,
-            contamination=IFOREST_CONTAMINATION,
-            random_state=RANDOM_STATE,
-            n_jobs=-1
-        )
-        self.iforest_acc.fit(acc_feat_df)
-        print(f"✓ Account Velocity Isolation Forest fitted on {len(acc_feat_df)} training instances.")
-
-        # ----------------------------------------------------------------------
-        # B2. Isolation Forest: ATM Temporal Liquidity Anomaly
-        # Features: [withdrawals_last_3h, off_peak_night_ratio, avg_withdrawal_size_at_atm]
-        # ----------------------------------------------------------------------
-        print("\n[Component B2] Fitting ATM Temporal Liquidity Isolation Forest...")
-        atm_feat_rows = []
-        # Sample across active train events and ATMs to capture baseline liquidity profiles
-        for _, ev in train_events.iloc[::ATM_BASELINE_STRIDE].iterrows():
-            t0 = ev["prediction_datetime"]
-            t_3h = t0 - pd.Timedelta(hours=LIQUIDITY_LOOKBACK_HOURS)
-            for atm_id in atm_locations["atm_id"].unique():
-                sub_wd = withdrawals[
-                    (withdrawals["atm_id"] == atm_id) &
-                    (withdrawals["withdrawal_datetime"] <= t0)
-                ]
-                w_3h = len(sub_wd[sub_wd["withdrawal_datetime"] >= t_3h])
-                if not sub_wd.empty:
-                    hours = sub_wd["withdrawal_datetime"].dt.hour
-                    night_ratio = float(((hours >= 22) | (hours < 6)).mean())
-                    avg_size = float(sub_wd["amount"].mean())
-                else:
-                    night_ratio = 0.0
-                    avg_size = 0.0
-                atm_feat_rows.append([w_3h, night_ratio, avg_size])
-
-        atm_feat_df = pd.DataFrame(
-            atm_feat_rows,
-            columns=["withdrawals_last_3h", "off_peak_night_ratio", "avg_withdrawal_size_at_atm"]
-        )
-
-        self.iforest_atm = IsolationForest(
-            n_estimators=IFOREST_N_ESTIMATORS,
-            contamination=IFOREST_CONTAMINATION,
-            random_state=RANDOM_STATE,
-            n_jobs=-1
-        )
-        self.iforest_atm.fit(atm_feat_df)
-        print(f"✓ ATM Liquidity Isolation Forest fitted on {len(atm_feat_df)} baseline terminal records.")
-
-        if self.artifacts_dir:
+        if self.artifacts_dir is not None:
             self.save(self.artifacts_dir)
+
+        return self
+
+    # ------------------------------------------------------------------
+    # Serialization
+    # ------------------------------------------------------------------
 
     def save(self, artifacts_dir: Union[str, Path]) -> None:
         """Persists fitted DBSCAN core points and Isolation Forest estimators."""
@@ -278,6 +350,10 @@ class UnsupervisedFeatureEngine:
         self.iforest_acc = joblib.load(if_acc_path)
         self.iforest_atm = joblib.load(if_atm_path)
         return self
+
+    # ------------------------------------------------------------------
+    # Inference Scoring Methods
+    # ------------------------------------------------------------------
 
     def compute_dbscan_features(
         self,
@@ -315,92 +391,145 @@ class UnsupervisedFeatureEngine:
     def compute_account_velocity_score(
         self,
         account_id: str,
-        pred_time: pd.Timestamp,
-        transactions_df: pd.DataFrame
+        pred_time: Union[str, pd.Timestamp],
+        transactions_df: pd.DataFrame,
     ) -> float:
         """
-        Computes shifted anomaly score -iforest_acc.decision_function(...) for an account.
-        Higher positive score indicates higher velocity anomaly.
+        Computes negated Isolation Forest decision score (-decision_function) for an account.
+        Positive values indicate elevated short-window fund velocity / fan-in anomalies.
         """
-        if self.iforest_acc is None:
+        if self.iforest_acc is None or transactions_df is None or transactions_df.empty:
             return 0.0
 
-        if not isinstance(pred_time, pd.Timestamp):
-            pred_time = pd.to_datetime(pred_time)
-
-        t_start = pred_time - pd.Timedelta(hours=2)
-
-        if not pd.api.types.is_datetime64_any_dtype(transactions_df["transaction_datetime"]):
-            tx_dt = pd.to_datetime(transactions_df["transaction_datetime"])
-        else:
-            tx_dt = transactions_df["transaction_datetime"]
-
-        sub_mask = (
-            (transactions_df["receiver_account_id"] == account_id) &
-            (tx_dt >= t_start) &
-            (tx_dt <= pred_time)
-        )
-        sub_tx = transactions_df[sub_mask]
-
-        tx_count = len(sub_tx)
-        amount_sum = float(sub_tx["amount"].sum()) if not sub_tx.empty else 0.0
-        unique_senders = int(sub_tx["sender_account_id"].nunique()) if not sub_tx.empty else 0
-        if tx_count > 1:
-            diffs = tx_dt[sub_mask].sort_values().diff().dt.total_seconds().dropna()
-            avg_inter = float(diffs.mean()) if not diffs.empty else 0.0
-        else:
-            avg_inter = 0.0
-
-        sample_df = pd.DataFrame(
-            [[tx_count, amount_sum, unique_senders, avg_inter]],
-            columns=["tx_count_last_2h", "incoming_amount_sum", "unique_senders_count", "avg_inter_tx_seconds"]
-        )
-        score = - float(self.iforest_acc.decision_function(sample_df)[0])
+        ts = _ensure_timestamp(pred_time)
+        feat_vec = self._extract_account_velocity_vector(account_id, ts, transactions_df)
+        sample_df = pd.DataFrame([feat_vec], columns=ACCOUNT_VELOCITY_FEATURE_COLUMNS)
+        score = -float(self.iforest_acc.decision_function(sample_df)[0])
         return round(score, 4)
 
     def compute_atm_liquidity_scores(
         self,
-        atm_ids: list,
-        pred_time: pd.Timestamp,
+        atm_ids: List[str],
+        pred_time: Union[str, pd.Timestamp],
         withdrawals_df: pd.DataFrame,
-        wd_by_atm: Optional[dict] = None
+        wd_by_atm: Optional[Dict[str, pd.DataFrame]] = None,
     ) -> np.ndarray:
         """
-        Batch computes shifted anomaly scores for candidate ATMs at pred_time.
+        Batch-computes negated Isolation Forest decision scores for candidate ATMs at `pred_time`.
         """
         if self.iforest_atm is None or len(atm_ids) == 0:
-            return np.zeros(len(atm_ids))
+            return np.zeros(len(atm_ids), dtype=float)
 
-        if not isinstance(pred_time, pd.Timestamp):
-            pred_time = pd.to_datetime(pred_time)
+        if withdrawals_df is None or withdrawals_df.empty:
+            if wd_by_atm is None:
+                return np.zeros(len(atm_ids), dtype=float)
 
-        t_3h = pred_time - pd.Timedelta(hours=3)
-        atm_samples = []
+        ts = _ensure_timestamp(pred_time)
+        window_start = ts - pd.Timedelta(hours=LIQUIDITY_LOOKBACK_HOURS)
 
         if wd_by_atm is None:
             if not pd.api.types.is_datetime64_any_dtype(withdrawals_df["withdrawal_datetime"]):
                 withdrawals_df = withdrawals_df.copy()
                 withdrawals_df["withdrawal_datetime"] = pd.to_datetime(withdrawals_df["withdrawal_datetime"])
-            wd_by_atm = {k: v for k, v in withdrawals_df.groupby("atm_id")}
+            wd_by_atm = {atm_id: grp for atm_id, grp in withdrawals_df.groupby("atm_id")}
 
+        atm_samples: List[List[float]] = []
         for aid in atm_ids:
             sub_wd = wd_by_atm.get(aid)
-            if sub_wd is not None and not sub_wd.empty:
-                sub_prior = sub_wd[sub_wd["withdrawal_datetime"] <= pred_time]
-                if not sub_prior.empty:
-                    w_3h = int((sub_prior["withdrawal_datetime"] >= t_3h).sum())
-                    hours = sub_prior["withdrawal_datetime"].dt.hour
-                    night_ratio = float(((hours >= 22) | (hours < 6)).mean())
-                    avg_size = float(sub_prior["amount"].mean())
-                else:
-                    w_3h, night_ratio, avg_size = 0, 0.0, 0.0
-            else:
-                w_3h, night_ratio, avg_size = 0, 0.0, 0.0
-            atm_samples.append([w_3h, night_ratio, avg_size])
+            sub_prior = (
+                sub_wd[sub_wd["withdrawal_datetime"] <= ts]
+                if sub_wd is not None and not sub_wd.empty
+                else None
+            )
+            atm_samples.append(self._extract_atm_liquidity_vector(sub_prior, window_start))
 
-        samples_df = pd.DataFrame(
-            atm_samples,
-            columns=["withdrawals_last_3h", "off_peak_night_ratio", "avg_withdrawal_size_at_atm"]
-        )
-        raw_scores = - self.iforest_atm.decision_function(samples_df)
+        samples_df = pd.DataFrame(atm_samples, columns=ATM_LIQUIDITY_FEATURE_COLUMNS)
+        raw_scores = -self.iforest_atm.decision_function(samples_df)
         return np.round(raw_scores, 4)
+
+    def score_candidate_batch(
+        self,
+        account_id: str,
+        pred_time: Union[str, pd.Timestamp],
+        candidate_lats: np.ndarray,
+        candidate_lons: np.ndarray,
+        candidate_atm_ids: List[str],
+        transactions_df: Optional[pd.DataFrame],
+        withdrawals_df: Optional[pd.DataFrame],
+        wd_by_atm: Optional[Dict[str, pd.DataFrame]] = None,
+    ) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Computes all unsupervised candidate signals in a single coordinated call:
+          (account_velocity_score, hotspot_dists_km, in_hotspot_flags, atm_liquidity_scores).
+        """
+        ts = _ensure_timestamp(pred_time)
+        acc_velocity = self.compute_account_velocity_score(account_id, ts, transactions_df)
+        hotspot_dists, in_hotspots = self.compute_dbscan_features(candidate_lats, candidate_lons)
+        atm_liq_scores = self.compute_atm_liquidity_scores(
+            candidate_atm_ids,
+            ts,
+            withdrawals_df,
+            wd_by_atm=wd_by_atm,
+        )
+        return acc_velocity, hotspot_dists, in_hotspots, atm_liq_scores
+
+
+def compute_unsupervised_candidate_features(
+    engine: Optional[UnsupervisedFeatureEngine],
+    account_id: str,
+    pred_time: Union[str, pd.Timestamp],
+    candidate_lats: np.ndarray,
+    candidate_lons: np.ndarray,
+    candidate_atm_ids: List[str],
+    transactions_df: Optional[pd.DataFrame],
+    withdrawals_df: Optional[pd.DataFrame],
+    wd_by_atm: Optional[Dict[str, pd.DataFrame]] = None,
+) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Safe inference wrapper around `UnsupervisedFeatureEngine.score_candidate_batch`.
+    Returns neutral fallback values if the unsupervised engine is unavailable.
+    """
+    n_candidates = len(candidate_atm_ids)
+    if engine is None:
+        return (
+            0.0,
+            np.full(n_candidates, DBSCAN_FALLBACK_DISTANCE_KM, dtype=float),
+            np.zeros(n_candidates, dtype=int),
+            np.zeros(n_candidates, dtype=float),
+        )
+
+    return engine.score_candidate_batch(
+        account_id=account_id,
+        pred_time=pred_time,
+        candidate_lats=candidate_lats,
+        candidate_lons=candidate_lons,
+        candidate_atm_ids=candidate_atm_ids,
+        transactions_df=transactions_df,
+        withdrawals_df=withdrawals_df,
+        wd_by_atm=wd_by_atm,
+    )
+
+
+def load_unsupervised_engine(
+    primary_dir: Union[str, Path],
+    fallback_dir: Optional[Union[str, Path]] = None,
+) -> Optional[UnsupervisedFeatureEngine]:
+    """
+    Attempts to load pre-trained unsupervised artifacts from `primary_dir`
+    (with optional fallback directory), returning None on failure.
+    """
+    candidate_dirs = [Path(primary_dir)]
+    if fallback_dir is not None and Path(fallback_dir) != Path(primary_dir):
+        candidate_dirs.append(Path(fallback_dir))
+
+    engine = UnsupervisedFeatureEngine(artifacts_dir=candidate_dirs[0])
+    for artifact_dir in candidate_dirs:
+        try:
+            engine.load(artifact_dir)
+            engine.artifacts_dir = artifact_dir
+            return engine
+        except FileNotFoundError:
+            continue
+        except Exception:
+            continue
+    return None
