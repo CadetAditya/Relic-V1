@@ -7,7 +7,7 @@ Strictly Leakage-Free: Fitted exclusively on historical training events (Events 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 import joblib
@@ -46,19 +46,99 @@ except ImportError:
     TRAIN_EVENTS_COUNT = 254
 
 
+def _ensure_timestamp(value: Union[str, pd.Timestamp]) -> pd.Timestamp:
+    """Normalizes string or timestamp-like values into a pandas Timestamp."""
+    return value if isinstance(value, pd.Timestamp) else pd.to_datetime(value)
+
+
+def _ensure_datetime_series(df: pd.DataFrame, column: str) -> pd.Series:
+    """Returns a datetime64 Series for `column` without mutating the caller DataFrame."""
+    series = df[column]
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    return pd.to_datetime(series)
+
+
+def _haversine_distance_matrix_km(
+    query_lats: np.ndarray,
+    query_lons: np.ndarray,
+    core_lats: np.ndarray,
+    core_lons: np.ndarray,
+) -> np.ndarray:
+    """Computes pairwise great-circle distances (km) between query and core points."""
+    phi_query = np.radians(query_lats)[:, None]
+    phi_core = np.radians(core_lats)[None, :]
+    delta_phi = phi_core - phi_query
+    delta_lambda = np.radians(core_lons)[None, :] - np.radians(query_lons)[:, None]
+
+    hav = (
+        np.sin(delta_phi / 2.0) ** 2
+        + np.cos(phi_query) * np.cos(phi_core) * (np.sin(delta_lambda / 2.0) ** 2)
+    )
+    return EARTH_RADIUS_KM * 2.0 * np.arcsin(np.clip(np.sqrt(hav), 0.0, 1.0))
+
+
 class UnsupervisedFeatureEngine:
     """
-    Manages the offline training and real-time inference of:
-      1. DBSCAN Spatial Fraud Hotspot Clustering
-      2. Account Velocity Anomaly Scorer (Isolation Forest)
-      3. ATM Temporal Liquidity Anomaly Scorer (Isolation Forest)
+    Coordinates offline fitting, artifact persistence, and real-time inference
+    for RELIC's unsupervised spatial and behavioral anomaly sub-models.
     """
 
-    def __init__(self, artifacts_dir: Path = None):
-        self.artifacts_dir = artifacts_dir
-        self.dbscan_core_points_deg = None  # (N, 2) [latitude, longitude] in degrees
-        self.iforest_acc = None
-        self.iforest_atm = None
+    DBSCAN_ARTIFACT_NAME = "dbscan_fraud_clusters.joblib"
+    IFOREST_ACC_ARTIFACT_NAME = "iforest_account_velocity.joblib"
+    IFOREST_ATM_ARTIFACT_NAME = "iforest_atm_liquidity.joblib"
+
+    def __init__(self, artifacts_dir: Optional[Path] = None):
+        self.artifacts_dir = Path(artifacts_dir) if artifacts_dir is not None else None
+        self.dbscan_core_points_deg: Optional[np.ndarray] = None
+        self.iforest_acc: Optional[IsolationForest] = None
+        self.iforest_atm: Optional[IsolationForest] = None
+
+    def _fit_dbscan_hotspots(
+        self,
+        withdrawals: pd.DataFrame,
+        atm_locations: pd.DataFrame,
+        train_cutoff: pd.Timestamp,
+    ) -> np.ndarray:
+        """Fits haversine DBSCAN over verified training-window fraud withdrawals."""
+        print("\n[Component A] Fitting DBSCAN on verified fraud coordinates...")
+        train_fraud_wd = withdrawals[
+            (withdrawals["fraud_linked"] == 1)
+            & (withdrawals["withdrawal_datetime"] <= train_cutoff)
+        ]
+
+        fraud_geo = train_fraud_wd.merge(
+            atm_locations[["atm_id", "latitude", "longitude"]],
+            on="atm_id",
+            how="inner",
+        ).dropna(subset=["latitude", "longitude"])
+
+        if fraud_geo.empty:
+            print("! Warning: No fraud coordinate records available before training cutoff.")
+            return np.empty((0, 2))
+
+        coords_deg = fraud_geo[["latitude", "longitude"]].values
+        coords_rad = np.radians(coords_deg)
+
+        dbscan = DBSCAN(
+            eps=DBSCAN_HOTSPOT_RADIUS_KM / EARTH_RADIUS_KM,
+            min_samples=DBSCAN_MIN_SAMPLES,
+            metric="haversine",
+        )
+        dbscan.fit(coords_rad)
+
+        core_indices = dbscan.core_sample_indices_
+        if len(core_indices) == 0:
+            print("! Warning: No DBSCAN core points found with current eps/min_samples.")
+            return np.empty((0, 2))
+
+        core_points_deg = np.unique(coords_deg[core_indices], axis=0)
+        n_clusters = len(set(dbscan.labels_)) - (1 if -1 in dbscan.labels_ else 0)
+        print(
+            f"✓ DBSCAN identified {n_clusters} spatial clusters with "
+            f"{len(core_points_deg)} unique core cashpoints."
+        )
+        return core_points_deg
 
     def fit(
         self,
@@ -81,45 +161,14 @@ class UnsupervisedFeatureEngine:
         print(f"✓ Training window cutoff datetime: {train_cutoff} ({len(train_events)} events)")
 
         withdrawals = tables["withdrawals"].copy()
-        withdrawals["withdrawal_datetime"] = pd.to_datetime(withdrawals["withdrawal_datetime"])
+        withdrawals["withdrawal_datetime"] = _ensure_datetime_series(withdrawals, "withdrawal_datetime")
         atm_locations = tables["atm_locations"].copy()
         transactions = tables["transactions"].copy()
-        transactions["transaction_datetime"] = pd.to_datetime(transactions["transaction_datetime"])
+        transactions["transaction_datetime"] = _ensure_datetime_series(transactions, "transaction_datetime")
 
-        # ----------------------------------------------------------------------
-        # A. DBSCAN: Spatial Fraud Hotspot Clustering
-        # ----------------------------------------------------------------------
-        print("\n[Component A] Fitting DBSCAN on verified fraud coordinates...")
-        train_fraud_wd = withdrawals[
-            (withdrawals["fraud_linked"] == 1) &
-            (withdrawals["withdrawal_datetime"] <= train_cutoff)
-        ]
-
-        fraud_geo = train_fraud_wd.merge(
-            atm_locations[["atm_id", "latitude", "longitude"]],
-            on="atm_id",
-            how="inner"
-        ).dropna(subset=["latitude", "longitude"])
-
-        coords_deg = fraud_geo[["latitude", "longitude"]].values
-        coords_rad = np.radians(coords_deg)
-
-        # eps in radians; min_samples from centralized config
-        dbscan = DBSCAN(
-            eps=DBSCAN_HOTSPOT_RADIUS_KM / EARTH_RADIUS_KM,
-            min_samples=DBSCAN_MIN_SAMPLES,
-            metric="haversine",
+        self.dbscan_core_points_deg = self._fit_dbscan_hotspots(
+            withdrawals, atm_locations, _ensure_timestamp(train_cutoff)
         )
-        dbscan.fit(coords_rad)
-
-        core_indices = dbscan.core_sample_indices_
-        if len(core_indices) > 0:
-            self.dbscan_core_points_deg = np.unique(coords_deg[core_indices], axis=0)
-            n_clusters = len(set(dbscan.labels_)) - (1 if -1 in dbscan.labels_ else 0)
-            print(f"✓ DBSCAN identified {n_clusters} spatial clusters with {len(self.dbscan_core_points_deg)} unique core cashpoints.")
-        else:
-            self.dbscan_core_points_deg = np.empty((0, 2))
-            print("! Warning: No DBSCAN core points found with current eps/min_samples.")
 
         # ----------------------------------------------------------------------
         # B1. Isolation Forest: Account Velocity Anomaly
@@ -205,53 +254,62 @@ class UnsupervisedFeatureEngine:
         if self.artifacts_dir:
             self.save(self.artifacts_dir)
 
-    def save(self, artifacts_dir: Path):
-        """Saves fitted unsupervised models to disk."""
-        artifacts_dir = Path(artifacts_dir)
-        artifacts_dir.mkdir(parents=True, exist_ok=True)
+    def save(self, artifacts_dir: Union[str, Path]) -> None:
+        """Persists fitted DBSCAN core points and Isolation Forest estimators."""
+        target_dir = Path(artifacts_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
 
-        joblib.dump(self.dbscan_core_points_deg, artifacts_dir / "dbscan_fraud_clusters.joblib")
-        joblib.dump(self.iforest_acc, artifacts_dir / "iforest_account_velocity.joblib")
-        joblib.dump(self.iforest_atm, artifacts_dir / "iforest_atm_liquidity.joblib")
-        print(f"✓ Unsupervised model artifacts saved to {artifacts_dir}")
+        joblib.dump(self.dbscan_core_points_deg, target_dir / self.DBSCAN_ARTIFACT_NAME)
+        joblib.dump(self.iforest_acc, target_dir / self.IFOREST_ACC_ARTIFACT_NAME)
+        joblib.dump(self.iforest_atm, target_dir / self.IFOREST_ATM_ARTIFACT_NAME)
+        print(f"✓ Unsupervised model artifacts saved to {target_dir}")
 
-    def load(self, artifacts_dir: Path):
-        """Loads fitted unsupervised models from disk."""
-        artifacts_dir = Path(artifacts_dir)
-        dbscan_path = artifacts_dir / "dbscan_fraud_clusters.joblib"
-        if_acc_path = artifacts_dir / "iforest_account_velocity.joblib"
-        if_atm_path = artifacts_dir / "iforest_atm_liquidity.joblib"
+    def load(self, artifacts_dir: Union[str, Path]) -> "UnsupervisedFeatureEngine":
+        """Loads fitted DBSCAN core points and Isolation Forest estimators from disk."""
+        source_dir = Path(artifacts_dir)
+        dbscan_path = source_dir / self.DBSCAN_ARTIFACT_NAME
+        if_acc_path = source_dir / self.IFOREST_ACC_ARTIFACT_NAME
+        if_atm_path = source_dir / self.IFOREST_ATM_ARTIFACT_NAME
 
-        if not dbscan_path.exists() or not if_acc_path.exists() or not if_atm_path.exists():
-            raise FileNotFoundError(f"Unsupervised artifacts missing in {artifacts_dir}")
+        if not (dbscan_path.exists() and if_acc_path.exists() and if_atm_path.exists()):
+            raise FileNotFoundError(f"Unsupervised artifacts missing in {source_dir}")
 
         self.dbscan_core_points_deg = joblib.load(dbscan_path)
         self.iforest_acc = joblib.load(if_acc_path)
         self.iforest_atm = joblib.load(if_atm_path)
+        return self
 
-    def compute_dbscan_features(self, lats: np.ndarray, lons: np.ndarray):
+    def compute_dbscan_features(
+        self,
+        lats: np.ndarray,
+        lons: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Vectorized computation of:
-          - dist_to_nearest_hotspot_km: Min Haversine distance to nearest DBSCAN core point
-          - is_in_fraud_hotspot: 1 if distance <= 1.5 km, else 0
+          - dist_to_nearest_hotspot_km: minimum Haversine distance to a DBSCAN core point
+          - is_in_fraud_hotspot: 1 if distance <= DBSCAN_HOTSPOT_RADIUS_KM, else 0
         """
+        lats_arr = np.asarray(lats, dtype=float)
+        lons_arr = np.asarray(lons, dtype=float)
+        n_candidates = len(lats_arr)
+
+        if n_candidates == 0:
+            return np.empty(0, dtype=float), np.empty(0, dtype=int)
+
         if self.dbscan_core_points_deg is None or len(self.dbscan_core_points_deg) == 0:
-            return np.full(len(lats), 99.0), np.zeros(len(lats), dtype=int)
+            return (
+                np.full(n_candidates, DBSCAN_FALLBACK_DISTANCE_KM, dtype=float),
+                np.zeros(n_candidates, dtype=int),
+            )
 
-        core_lats = self.dbscan_core_points_deg[:, 0]
-        core_lons = self.dbscan_core_points_deg[:, 1]
-
-        phi1 = np.radians(lats)[:, None]
-        phi2 = np.radians(core_lats)[None, :]
-        dphi = phi2 - phi1
-        dlambda = np.radians(core_lons)[None, :] - np.radians(lons)[:, None]
-
-        a = np.sin(dphi / 2.0) ** 2 + np.cos(phi1) * np.cos(phi2) * np.sin(dlambda / 2.0) ** 2
-        dists_km = 6371.0 * 2.0 * np.arcsin(np.clip(np.sqrt(a), 0, 1))
-
+        dists_km = _haversine_distance_matrix_km(
+            lats_arr,
+            lons_arr,
+            self.dbscan_core_points_deg[:, 0],
+            self.dbscan_core_points_deg[:, 1],
+        )
         min_dists = dists_km.min(axis=1)
-        is_hotspot = (min_dists <= 1.5).astype(int)
-
+        is_hotspot = (min_dists <= DBSCAN_HOTSPOT_RADIUS_KM).astype(int)
         return np.round(min_dists, 4), is_hotspot
 
     def compute_account_velocity_score(
