@@ -30,7 +30,10 @@ try:
         CAL_WEIGHT_USAGE,
         CAL_WEIGHT_LAST_ATM,
     )
-    from ml.pipeline.unsupervised_models import UnsupervisedFeatureEngine
+    from ml.pipeline.unsupervised_models import (
+        compute_unsupervised_candidate_features,
+        load_unsupervised_engine,
+    )
 except ImportError:
     from src.config import (
         ACCOUNTS_FILE,
@@ -45,7 +48,10 @@ except ImportError:
         CAL_WEIGHT_USAGE,
         CAL_WEIGHT_LAST_ATM,
     )
-    from ml.pipeline.unsupervised_models import UnsupervisedFeatureEngine
+    from ml.pipeline.unsupervised_models import (
+        compute_unsupervised_candidate_features,
+        load_unsupervised_engine,
+    )
 
 
 def predict_for_account(
@@ -70,17 +76,12 @@ def predict_for_account(
     model = joblib.load(model_path)
 
     # Load unsupervised feature engine
-    unsupervised_engine = None
-    if UnsupervisedFeatureEngine is not None:
-        try:
-            engine = UnsupervisedFeatureEngine(artifacts_dir=OUTPUTS_DIR)
-            try:
-                engine.load(OUTPUTS_DIR)
-            except Exception:
-                engine.load(PROJECT_ROOT / "data" / "outputs")
-            unsupervised_engine = engine
-        except Exception as e:
-            print(f"Warning: Could not load unsupervised engine: {e}")
+    unsupervised_engine = load_unsupervised_engine(
+        OUTPUTS_DIR,
+        fallback_dir=PROJECT_ROOT / "data" / "outputs",
+    )
+    if unsupervised_engine is None:
+        print("Warning: Could not load unsupervised engine artifacts; falling back to neutral defaults.")
 
     # Load lookup tables
     accounts = pd.read_csv(ACCOUNTS_FILE).set_index("account_id")
@@ -140,25 +141,19 @@ def predict_for_account(
         ref_lon = float(city_atms["longitude"].mean())
         cent_lat, cent_lon = ref_lat, ref_lon
 
-    # Compute Unsupervised features
-    acc_velocity_anomaly = 0.0
-    if unsupervised_engine is not None:
-        acc_velocity_anomaly = unsupervised_engine.compute_account_velocity_score(
-            account_id, t0, transactions
+    # Compute unsupervised spatial hotspot and anomaly features
+    acc_velocity_anomaly, hotspot_dists, in_hotspots, atm_liq_scores = (
+        compute_unsupervised_candidate_features(
+            engine=unsupervised_engine,
+            account_id=account_id,
+            pred_time=t0,
+            candidate_lats=city_atms["latitude"].values,
+            candidate_lons=city_atms["longitude"].values,
+            candidate_atm_ids=city_atms["atm_id"].tolist(),
+            transactions_df=transactions,
+            withdrawals_df=withdrawals,
         )
-        hotspot_dists, in_hotspots = unsupervised_engine.compute_dbscan_features(
-            city_atms["latitude"].values,
-            city_atms["longitude"].values
-        )
-        atm_liq_scores = unsupervised_engine.compute_atm_liquidity_scores(
-            city_atms["atm_id"].tolist(),
-            t0,
-            withdrawals
-        )
-    else:
-        hotspot_dists = np.full(len(city_atms), 99.0)
-        in_hotspots = np.zeros(len(city_atms), dtype=int)
-        atm_liq_scores = np.zeros(len(city_atms))
+    )
 
     rows = []
     for idx, (_, arow) in enumerate(city_atms.iterrows()):

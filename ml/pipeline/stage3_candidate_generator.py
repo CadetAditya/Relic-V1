@@ -28,7 +28,10 @@ try:
         OUTPUTS_DIR,
         TRAIN_EVENTS_COUNT,
     )
-    from ml.pipeline.unsupervised_models import UnsupervisedFeatureEngine
+    from ml.pipeline.unsupervised_models import (
+        UnsupervisedFeatureEngine,
+        compute_unsupervised_candidate_features,
+    )
 except ImportError:
     from src.config import (
         CANDIDATE_ATM_FEATURES_FILE,
@@ -41,7 +44,10 @@ except ImportError:
         OUTPUTS_DIR,
         TRAIN_EVENTS_COUNT,
     )
-    from ml.pipeline.unsupervised_models import UnsupervisedFeatureEngine
+    from ml.pipeline.unsupervised_models import (
+        UnsupervisedFeatureEngine,
+        compute_unsupervised_candidate_features,
+    )
 
 
 def build_candidate_atm_features(
@@ -123,16 +129,18 @@ def build_candidate_atm_features(
             city_atms = atm_locations.copy()
 
         # Compute unsupervised features for this prediction event
-        acc_velocity_anomaly = engine.compute_account_velocity_score(account_id, pred_time, transactions)
-        hotspot_dists, in_hotspots = engine.compute_dbscan_features(
-            city_atms["latitude"].values,
-            city_atms["longitude"].values
-        )
-        atm_liq_scores = engine.compute_atm_liquidity_scores(
-            city_atms["atm_id"].tolist(),
-            pred_time,
-            withdrawals,
-            wd_by_atm=wd_by_atm
+        acc_velocity_anomaly, hotspot_dists, in_hotspots, atm_liq_scores = (
+            compute_unsupervised_candidate_features(
+                engine=engine,
+                account_id=account_id,
+                pred_time=pred_time,
+                candidate_lats=city_atms["latitude"].values,
+                candidate_lons=city_atms["longitude"].values,
+                candidate_atm_ids=city_atms["atm_id"].tolist(),
+                transactions_df=transactions,
+                withdrawals_df=withdrawals,
+                wd_by_atm=wd_by_atm,
+            )
         )
 
         # Prior withdrawals strictly before prediction_time

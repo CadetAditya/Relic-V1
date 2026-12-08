@@ -18,9 +18,15 @@ if str(settings.BASE_DIR) not in sys.path:
     sys.path.insert(0, str(settings.BASE_DIR))
 
 try:
-    from ml.pipeline.unsupervised_models import UnsupervisedFeatureEngine
+    from ml.pipeline.unsupervised_models import (
+        UnsupervisedFeatureEngine,
+        compute_unsupervised_candidate_features,
+        load_unsupervised_engine,
+    )
 except ImportError:
     UnsupervisedFeatureEngine = None
+    compute_unsupervised_candidate_features = None
+    load_unsupervised_engine = None
 
 # Feature columns required by the 20-dimensional Calibrated Random Forest model
 ML_MODEL_FEATURES = [
@@ -74,18 +80,15 @@ class MLInferenceService:
             print(f"[ML Service] Model file not found at {settings.MODEL_PATH}")
             self.model = None
 
-        if UnsupervisedFeatureEngine is not None:
-            try:
-                engine = UnsupervisedFeatureEngine(artifacts_dir=settings.ML_ARTIFACTS_DIR)
-                try:
-                    engine.load(settings.ML_ARTIFACTS_DIR)
-                except Exception:
-                    engine.load(settings.OUTPUTS_DIR)
-                self.unsupervised_engine = engine
+        if load_unsupervised_engine is not None:
+            self.unsupervised_engine = load_unsupervised_engine(
+                settings.ML_ARTIFACTS_DIR,
+                fallback_dir=settings.OUTPUTS_DIR,
+            )
+            if self.unsupervised_engine is not None:
                 print("[ML Service] Successfully loaded UnsupervisedFeatureEngine (DBSCAN & Isolation Forests)")
-            except Exception as e:
-                print(f"[ML Service] Warning: Could not load unsupervised engine: {e}")
-                self.unsupervised_engine = None
+            else:
+                print("[ML Service] Warning: Unsupervised engine artifacts not found; using fallback defaults.")
 
     def predict(
         self,
@@ -210,24 +213,22 @@ class MLInferenceService:
             ref_lon = float(city_atms["longitude"].mean()) if not city_atms.empty else 72.8777
             cent_lat, cent_lon = ref_lat, ref_lon
 
-        # 7. Unsupervised Feature Generation (DBSCAN & Isolation Forest <2ms)
-        acc_velocity_anomaly = 0.0
-        if self.unsupervised_engine is not None and self.data_service.transactions_df is not None and not self.data_service.transactions_df.empty:
-            acc_velocity_anomaly = self.unsupervised_engine.compute_account_velocity_score(
-                target_account, t0, self.data_service.transactions_df
-            )
-
-        if self.unsupervised_engine is not None and not city_atms.empty:
-            hotspot_dists, in_hotspots = self.unsupervised_engine.compute_dbscan_features(
-                city_atms["latitude"].values,
-                city_atms["longitude"].values
-            )
-            atm_liq_scores = self.unsupervised_engine.compute_atm_liquidity_scores(
-                city_atms["atm_id"].tolist(),
-                t0,
-                self.data_service.withdrawals_df
+        # 7. Unsupervised Feature Generation (DBSCAN & Isolation Forest)
+        if compute_unsupervised_candidate_features is not None:
+            acc_velocity_anomaly, hotspot_dists, in_hotspots, atm_liq_scores = (
+                compute_unsupervised_candidate_features(
+                    engine=self.unsupervised_engine,
+                    account_id=target_account,
+                    pred_time=t0,
+                    candidate_lats=city_atms["latitude"].values,
+                    candidate_lons=city_atms["longitude"].values,
+                    candidate_atm_ids=city_atms["atm_id"].tolist(),
+                    transactions_df=self.data_service.transactions_df,
+                    withdrawals_df=self.data_service.withdrawals_df,
+                )
             )
         else:
+            acc_velocity_anomaly = 0.0
             hotspot_dists = np.full(len(city_atms), 99.0)
             in_hotspots = np.zeros(len(city_atms), dtype=int)
             atm_liq_scores = np.zeros(len(city_atms))
