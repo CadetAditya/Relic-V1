@@ -14,6 +14,37 @@ import joblib
 from sklearn.cluster import DBSCAN
 from sklearn.ensemble import IsolationForest
 
+try:
+    from ml.pipeline.config import (
+        ATM_BASELINE_STRIDE,
+        DBSCAN_FALLBACK_DISTANCE_KM,
+        DBSCAN_HOTSPOT_RADIUS_KM,
+        DBSCAN_MIN_SAMPLES,
+        EARTH_RADIUS_KM,
+        IFOREST_CONTAMINATION,
+        IFOREST_N_ESTIMATORS,
+        LIQUIDITY_LOOKBACK_HOURS,
+        NIGHT_END_HOUR,
+        NIGHT_START_HOUR,
+        RANDOM_STATE,
+        TRAIN_EVENTS_COUNT,
+        VELOCITY_LOOKBACK_HOURS,
+    )
+except ImportError:
+    EARTH_RADIUS_KM = 6371.0
+    DBSCAN_HOTSPOT_RADIUS_KM = 1.5
+    DBSCAN_MIN_SAMPLES = 4
+    DBSCAN_FALLBACK_DISTANCE_KM = 99.0
+    VELOCITY_LOOKBACK_HOURS = 2
+    LIQUIDITY_LOOKBACK_HOURS = 3
+    IFOREST_N_ESTIMATORS = 100
+    IFOREST_CONTAMINATION = "auto"
+    ATM_BASELINE_STRIDE = 3
+    NIGHT_START_HOUR = 22
+    NIGHT_END_HOUR = 6
+    RANDOM_STATE = 42
+    TRAIN_EVENTS_COUNT = 254
+
 
 class UnsupervisedFeatureEngine:
     """
@@ -73,8 +104,12 @@ class UnsupervisedFeatureEngine:
         coords_deg = fraud_geo[["latitude", "longitude"]].values
         coords_rad = np.radians(coords_deg)
 
-        # eps = 1.5 km in radians; min_samples = 4
-        dbscan = DBSCAN(eps=1.5 / 6371.0, min_samples=4, metric="haversine")
+        # eps in radians; min_samples from centralized config
+        dbscan = DBSCAN(
+            eps=DBSCAN_HOTSPOT_RADIUS_KM / EARTH_RADIUS_KM,
+            min_samples=DBSCAN_MIN_SAMPLES,
+            metric="haversine",
+        )
         dbscan.fit(coords_rad)
 
         core_indices = dbscan.core_sample_indices_
@@ -120,9 +155,9 @@ class UnsupervisedFeatureEngine:
         )
 
         self.iforest_acc = IsolationForest(
-            n_estimators=100,
-            contamination="auto",
-            random_state=42,
+            n_estimators=IFOREST_N_ESTIMATORS,
+            contamination=IFOREST_CONTAMINATION,
+            random_state=RANDOM_STATE,
             n_jobs=-1
         )
         self.iforest_acc.fit(acc_feat_df)
@@ -135,9 +170,9 @@ class UnsupervisedFeatureEngine:
         print("\n[Component B2] Fitting ATM Temporal Liquidity Isolation Forest...")
         atm_feat_rows = []
         # Sample across active train events and ATMs to capture baseline liquidity profiles
-        for _, ev in train_events.iloc[::3].iterrows():
+        for _, ev in train_events.iloc[::ATM_BASELINE_STRIDE].iterrows():
             t0 = ev["prediction_datetime"]
-            t_3h = t0 - pd.Timedelta(hours=3)
+            t_3h = t0 - pd.Timedelta(hours=LIQUIDITY_LOOKBACK_HOURS)
             for atm_id in atm_locations["atm_id"].unique():
                 sub_wd = withdrawals[
                     (withdrawals["atm_id"] == atm_id) &
@@ -159,9 +194,9 @@ class UnsupervisedFeatureEngine:
         )
 
         self.iforest_atm = IsolationForest(
-            n_estimators=100,
-            contamination="auto",
-            random_state=42,
+            n_estimators=IFOREST_N_ESTIMATORS,
+            contamination=IFOREST_CONTAMINATION,
+            random_state=RANDOM_STATE,
             n_jobs=-1
         )
         self.iforest_atm.fit(atm_feat_df)

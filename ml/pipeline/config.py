@@ -44,6 +44,17 @@ DBSCAN_CLUSTERS_FILE = OUTPUTS_DIR / "dbscan_fraud_clusters.joblib"
 IFOREST_ACC_FILE = OUTPUTS_DIR / "iforest_account_velocity.joblib"
 IFOREST_ATM_FILE = OUTPUTS_DIR / "iforest_atm_liquidity.joblib"
 
+# Unsupervised Feature Engineering Hyperparameters (DBSCAN & Dual Isolation Forest)
+EARTH_RADIUS_KM = 6371.0
+DBSCAN_HOTSPOT_RADIUS_KM = 1.5
+DBSCAN_MIN_SAMPLES = 4
+DBSCAN_FALLBACK_DISTANCE_KM = 99.0
+VELOCITY_LOOKBACK_HOURS = 2
+LIQUIDITY_LOOKBACK_HOURS = 3
+IFOREST_N_ESTIMATORS = 100
+IFOREST_CONTAMINATION = "auto"
+ATM_BASELINE_STRIDE = 3
+
 # ==============================================================================
 # FEATURE CATEGORIES SPECIFIED IN D.PDF (ALL 34 DERIVED FEATURES)
 # ==============================================================================
