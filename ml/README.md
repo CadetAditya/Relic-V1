@@ -9,6 +9,9 @@ This directory encapsulates all Machine Learning components for the **RELIC** Cy
 ```
 ml/
 ├── artifacts/                           # Serialized model & evaluation outputs
+│   ├── dbscan_fraud_clusters.joblib     # DBSCAN spatial fraud hotspot core points
+│   ├── iforest_account_velocity.joblib  # Isolation Forest for account velocity anomalies
+│   ├── iforest_atm_liquidity.joblib     # Isolation Forest for ATM liquidity anomalies
 │   ├── random_forest_model.joblib       # Trained Calibrated Random Forest Model
 │   ├── evaluation_metrics.json          # Test metrics (Recall@3: 88.46%, MRR: 0.648)
 │   ├── feature_importance.csv           # Gini & permutation feature importances
@@ -18,6 +21,7 @@ ml/
 ├── pipeline/                            # Modular pipeline stages (Stage 1 to 6)
 │   ├── __init__.py
 │   ├── config.py                        # Hyperparameters, feature subsets, file paths
+│   ├── unsupervised_models.py           # Leakage-free DBSCAN & dual Isolation Forest engine
 │   ├── stage1_raw_loader.py             # Data loading & schema integrity checks
 │   ├── stage2_derived_features.py       # 34 Behavioral & money-trail derived features
 │   ├── stage3_candidate_generator.py    # City-level spatial decay & ATM candidate scoring
